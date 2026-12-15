@@ -480,9 +480,35 @@ function fbRoom(rtdb){const me=Math.random().toString(36).slice(2,12)+Date.now()
    onPeers(fn,err){const h=s=>{const v=s.val()||{},peers=[];for(const id in v){let p={};try{p=JSON.parse(v[id].p||'{}')}catch(e){}if(Date.now()-(v[id].t||0)>120000&&id!==me)continue;peers.push(Object.freeze({peer:id,presence:p,isMe:id===me,sameTab:id===me,by:null,kind:'viewer',guest:false,updatedAt:Date.now()}))}fn({peers,joined:[],left:[],updated:[]})};ref.on('value',h,e=>{if(err)err({code:'upstream_error',message:String(e&&e.message||e)})});return()=>ref.off('value',h)},
    leave(){alive=false;clearTimeout(pending);mine.remove().catch(()=>{});ref.off();return Promise.resolve()}}};
  const lobby=make('lobby');setInterval(()=>lobby.presence({}),60000);lobby.join=async n=>make('m-'+String(n).replace(/[^a-z0-9_-]/gi,'_'));return lobby}
+/* ===== Online ohne Konto: öffentlicher MQTT-Test-Server (nur außerhalb von Claude, z. B. GitHub Pages oder Swift-App) ===== */
+const MQTT_URLS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'],MQ_PRE='skydroproyale-x7k2/';
+const tmatch=(f,t)=>{const a=f.split('/'),b=t.split('/');for(let i=0;i<a.length;i++){if(a[i]==='#')return true;if(i>=b.length)return false;if(a[i]!=='+'&&a[i]!==b[i])return false}return a.length===b.length};
+async function mqConnect(){if(!window.mqtt)await loadScript('https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js');let last;for(const u of MQTT_URLS){try{return await new Promise((res,rej)=>{const cl=mqtt.connect(u,{clientId:'sdr_'+Math.random().toString(36).slice(2,12),clean:true,connectTimeout:8000,reconnectPeriod:3000,keepalive:30});const t=setTimeout(()=>{cl.end(true);rej(new Error('timeout'))},9000);cl.once('connect',()=>{clearTimeout(t);res(cl)});cl.once('error',e=>{clearTimeout(t);cl.end(true);rej(e)})})}catch(e){last=e}}throw last||new Error('mqtt')}
+function mqRoom(cl,sub){const me=Math.random().toString(36).slice(2,12);
+ const make=name=>{const base=MQ_PRE+'r/'+name,pres={},peers=new Map(),fns=new Set();let alive=true,pend=null,last=0,rt=0;
+  const emit=()=>{const arr=[],now=Date.now();for(const[id,v]of peers){if(now-v.t>7000&&id!==me){peers.delete(id);continue}arr.push(Object.freeze({peer:id,presence:v.p,isMe:id===me,sameTab:id===me,by:null,kind:'viewer',guest:false,updatedAt:v.t}))}for(const f of fns)f({peers:arr,joined:[],left:[],updated:[]})};
+  const un=sub(base+'/+',(t,s)=>{const id=t.slice(base.length+1);if(!s)peers.delete(id);else{try{peers.set(id,{p:JSON.parse(s),t:Date.now()})}catch(e){}}if(!rt)rt=setTimeout(()=>{rt=0;emit()},50)});
+  const send=()=>{pend=null;last=Date.now();if(alive)cl.publish(base+'/'+me,JSON.stringify(pres),{qos:0})};
+  const hb=setInterval(()=>{if(alive)send();emit()},2500);
+  return{presence(patch){for(const k in patch){if(patch[k]===null)delete pres[k];else pres[k]=patch[k]}if(!pend)pend=setTimeout(send,Math.max(0,110-(Date.now()-last)));return Promise.resolve()},
+   onPeers(fn){fns.add(fn);setTimeout(emit,0);return()=>fns.delete(fn)},
+   leave(){alive=false;clearInterval(hb);clearTimeout(pend);try{cl.publish(base+'/'+me,'',{qos:0})}catch(e){}un();return Promise.resolve()}}};
+ const lobby=make('lobby');lobby.join=async n=>make('m-'+String(n).replace(/[^a-z0-9_-]/gi,'_'));return lobby}
+function mqBackend(cl){const H=new Set(),T=p=>MQ_PRE+'d/'+p,P=s=>{if(!s)return null;try{return JSON.parse(s)}catch(e){return null}};
+ cl.on('message',(t,pl)=>{const s=pl.toString();for(const h of [...H])if(tmatch(h.f,t)){try{h.fn(t,s)}catch(e){console.warn(e)}}});
+ const sub=(f,fn)=>{const h={f,fn};H.add(h);cl.subscribe(f,{qos:0});return()=>{H.delete(h);if(![...H].some(x=>x.f===f))cl.unsubscribe(f)}};
+ const get=p=>new Promise(res=>{let done=false,un=null,to=null;const fin=v=>{if(done)return;done=true;clearTimeout(to);if(un)un();res(v)};un=sub(T(p),(t,s)=>fin(P(s)));to=setTimeout(()=>fin(null),2500)});
+ const pub=(p,v)=>new Promise((res,rej)=>cl.publish(T(p),v==null?'':JSON.stringify(v),{retain:true,qos:1},e=>e?rej(e):res()));
+ const upd=async(p,d)=>{const cur=await get(p);if(!cur)throw{code:'not-found'};return pub(p,Object.assign({},cur,d))};
+ const list=c=>new Promise(res=>{const m=new Map(),f=T(c)+'/+';const un=sub(f,(t,s)=>{const id=t.slice(f.length-1),v=P(s);if(v)m.set(id,v);else m.delete(id)});setTimeout(()=>{un();res([...m])},2500)});
+ const watchQ=(c,fld,v,fn)=>{const m=new Map(),f=T(c)+'/+';let tm=0;const fire=()=>{tm=0;fn([...m].filter(([id,d])=>d&&d[fld]===v))};const un=sub(f,(t,s)=>{const id=t.slice(f.length-1),d=P(s);if(d)m.set(id,d);else m.delete(id);if(!tm)tm=setTimeout(fire,80)});setTimeout(fire,2600);return un};
+ const db={doc:p=>({get:()=>get(p).then(v=>({exists:v!=null,data:()=>v})),set:d=>pub(p,d),update:d=>upd(p,d),delete:()=>pub(p,null),onSnapshot:(fn,err)=>sub(T(p),(t,s)=>{const v=P(s);fn({exists:v!=null,data:()=>v})})}),
+  collection:c=>({limit(){return this},get:()=>list(c).then(a=>({docs:a.map(([id,v])=>({id,data:()=>v}))})),where:(f,op,v)=>({onSnapshot:(fn,err)=>watchQ(c,f,v,a=>fn({docs:a.map(([id,d])=>({id,data:()=>d}))}))})})};
+ return{db,room:mqRoom(cl,sub)}}
 const capsReady=(async()=>{
  let db=null,user=null,room=null,canW=null,fbOk=false;
  if(FIREBASE_CONFIG&&FIREBASE_CONFIG.apiKey){try{await TO(loadFB(),12000);if(!firebase.apps.length)firebase.initializeApp(FIREBASE_CONFIG);const fdb=firebase.firestore();try{fdb.settings({ignoreUndefinedProperties:true})}catch(e){}await TO(fdb.doc('meta/ping').get(),8000);db=fdb;room=fbRoom(firebase.database());canW=true;fbOk=true}catch(e){console.warn('firebase',e)}}
+ if(!fbOk&&!(window.claude&&typeof window.claude.use==='function')){try{const cl=await TO(mqConnect(),25000);const MB=mqBackend(cl);db=MB.db;room=MB.room;canW=true;fbOk=true;window.__sdrNet='mqtt'}catch(e){console.warn('mqtt',e)}}
  if(!fbOk){[db,user,room]=await Promise.all([cap('db'),cap('user'),cap('room')]);try{if(user&&user.can)canW=await user.can('data.write')}catch(e){}}
  if(db&&canW!==false){Store.db=db;Store.online=true}
  NET.room=room;NET.ready=true;
@@ -676,7 +702,7 @@ $('#advgrid').onclick=async e=>{const b=e.target.closest('.door');if(!b)return;c
 async function pdoc(slug,fresh){if(!fresh&&PC[slug]&&Date.now()-PC[slug]._t<30000)return PC[slug];try{const d=await Store.get('players/'+slug);if(d){d._t=Date.now();PC[slug]=d}return d}catch(e){return PC[slug]||null}}
 const ost=s=>NET.online.get(s)||'off';
 function renderFriends(){if(!ME)return;
- $('#fnote').innerHTML=Store.online?'<b>So spielen deine Freunde mit</b><div class="muted">1. Der Besitzer des Spiels lädt sie oben über „Teilen“ mit ihrer E-Mail als Bearbeiter ein (sie brauchen einen Claude-Account). 2. Sie erstellen sich hier mit Name und PIN einen Account. 3. Du gibst unten ihren Namen ein, sie nehmen die Anfrage an – dann kannst du sie in deinen Trupp einladen.</div>':'<b>Offline-Modus</b><div class="muted">Accounts und Freunde gibt es gerade nur auf diesem Gerät. Damit Freunde von ihrem eigenen Handy mitspielen, muss der Online-Speicher freigeschaltet sein und der Besitzer sie beim Teilen als Bearbeiter einladen.</div>';
+ $('#fnote').innerHTML=Store.online&&window.__sdrNet?'<b>Online für alle</b><div class="muted">1. Schick deinem Freund den Link zu dieser Seite. 2. Er registriert sich mit Name und PIN. 3. Du gibst unten seinen Namen ein und er nimmt die Anfrage an – dann könnt ihr zusammen im Trupp spielen.</div>':Store.online?'<b>So spielen deine Freunde mit</b><div class="muted">1. Der Besitzer des Spiels lädt sie oben über „Teilen“ mit ihrer E-Mail als Bearbeiter ein (sie brauchen einen Claude-Account). 2. Sie erstellen sich hier mit Name und PIN einen Account. 3. Du gibst unten ihren Namen ein, sie nehmen die Anfrage an – dann kannst du sie in deinen Trupp einladen.</div>':'<b>Offline-Modus</b><div class="muted">Accounts und Freunde gibt es gerade nur auf diesem Gerät. Damit Freunde von ihrem eigenen Handy mitspielen, muss der Online-Speicher freigeschaltet sein und der Besitzer sie beim Teilen als Bearbeiter einladen.</div>';
  $('#freqn').textContent=FREQS.length?'('+FREQS.length+')':'';
  $('#freqs').innerHTML=FREQS.length?'<div class="sec">ANFRAGEN</div>'+FREQS.map(q=>`<div class="frow"><b>${esc(q.fromName)}</b><button class="btn g" data-fa="${esc(q.from)}">Annehmen</button><button class="btn ghost" data-fd="${esc(q.from)}">Ablehnen</button></div>`).join(''):'';
  const fl=ME.friends||[];
