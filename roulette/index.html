@@ -110,7 +110,7 @@ header h1{margin:0;font-size:clamp(32px,6vw,48px);line-height:1.05;color:var(--g
 </head>
 <body>
 <div class="wrap">
-<div class="banner" id="lost" hidden><span id="lostTxt">Verbindung zum Tisch verloren.</span><button class="btn s gold" id="bReconnect">Neu verbinden</button></div>
+<div class="banner" id="lost" hidden><span id="lostTxt">Verbindung zum Tisch verloren.</span><button class="btn s gold" id="bReconnect">Selbst übernehmen</button></div>
 <header>
   <div>
     <h1>Roulette</h1>
@@ -178,10 +178,10 @@ header h1{margin:0;font-size:clamp(32px,6vw,48px);line-height:1.05;color:var(--g
 </div>
 <div class="toast" id="toast" role="status"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.11.0/dist/mqtt.min.js"></script>
 <script>
 {
-const R_BET=20000,R_SPIN=6000,R_RES=4000,START=1000,PREFIX='frd-roulette-v1-';
+const R_BET=20000,R_SPIN=6000,R_RES=4000,START=1000;
 const ORDER=[0,32,15,19,4,21,2,25,17,34,6,27,13,36,11,30,8,23,10,5,24,16,33,1,20,14,31,9,22,18,29,7,28,12,35,3,26];
 const REDS=new Set([1,3,5,7,9,12,14,16,18,19,21,23,25,27,30,32,34,36]);
 const KEYS=new Set(['red','black','even','odd','low','high','d1','d2','d3','c1','c2','c3',...Array.from({length:37},(_,i)=>'n'+i)]);
@@ -205,83 +205,103 @@ const newCode=()=>{const A='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';const a=n
 let pid='';
 function pickId(name){const k='roulette-pid-'+name.toLowerCase();let v=store.get(k);if(typeof v!=='string'||v.length<6){v='p'+Math.random().toString(36).slice(2,12);store.set(k,v)}pid=v}
 
-/* ================= HOST ================= */
-const H={on:false,code:'',peer:null,conns:new Map(),players:{},round:1,phase:'bet',endsAt:0,result:null,history:[]};
-function hostSave(){store.set('roulette-host',{code:H.code,players:Object.fromEntries(Object.entries(H.players).map(([k,p])=>[k,{name:p.name,balance:p.balance+sum(p.bets),rebuys:p.rebuys}])),history:H.history,round:H.round})}
-function hostPlayer(id,name){let p=H.players[id];if(!p){p=H.players[id]={name,balance:START,rebuys:0,bets:{},ack:0,last:null,online:false}}
+/* ================= NETZ (MQTT über WebSocket) ================= */
+const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const TOPIC='frd-roulette-v2/';
+const N={cli:null,base:'',code:''};
+const dec=new TextDecoder();
+function brokerConnect(url){return new Promise(res=>{let done=false,c;
+  const fin=ok=>{if(done)return;done=true;clearTimeout(t);if(!ok){try{c&&c.end(true)}catch{}}res(ok?c:null)};
+  const t=setTimeout(()=>fin(false),7000);
+  try{c=mqtt.connect(url,{clientId:'rl'+Math.random().toString(36).slice(2,12),keepalive:20,reconnectPeriod:2000,connectTimeout:6000,clean:true,protocolVersion:4})}catch{return fin(false)}
+  c.once('connect',()=>fin(true));c.on('error',()=>{if(!done)fin(false)})})}
+const parse=buf=>{if(!buf||buf.length>300000)return null;try{return JSON.parse(dec.decode(buf))}catch{return null}};
+function probe(cli,base,ms){return new Promise(res=>{let got=null;
+  const h=(topic,buf,pk)=>{if(topic!==base+'/s')return;const s=parse(buf);if(!s||!Array.isArray(s.players))return;got=s;if(!(pk&&pk.retain))fin(true)};
+  const fin=live=>{clearTimeout(t);cli.removeListener('message',h);res({got,live:!!live})};
+  cli.on('message',h);cli.subscribe(base+'/s');const t=setTimeout(()=>fin(false),ms)})}
+function attach(cli,code){N.cli=cli;N.code=code;N.base=TOPIC+code;
+  cli.on('message',(topic,buf,pk)=>{const m=parse(buf);if(!m)return;
+    if(topic===N.base+'/s')handleState(m,pk&&pk.retain);else if(topic===N.base+'/a'&&H.on)hostAction(m)});
+  cli.subscribe(N.base+'/s');
+  cli.on('offline',()=>toast('Internet weg – verbinde neu…'));cli.on('connect',()=>{if(C.s)toast('Wieder verbunden')})}
+function pub(sub,obj,retain){if(!N.cli)return;try{N.cli.publish(N.base+'/'+sub,JSON.stringify(obj),{qos:0,retain:!!retain})}catch{}}
+
+/* ================= HOST (ein Gerät rechnet, alle anderen sehen zu) ================= */
+const H={on:false,players:{},round:1,phase:'bet',endsAt:0,result:null,history:[],timer:0,lastBc:0,onl:''};
+const isOn=(id,p,now)=>id===pid||now-(p.seen||0)<12000;
+function hostPlayer(id,name){let p=H.players[id];if(!p){p=H.players[id]={name:'Gast',balance:START,rebuys:0,bets:{},ack:0,last:null,seen:0}}
   if(name)p.name=String(name).slice(0,16);return p}
 function hostState(){const now=Date.now();
-  return{t:'state',code:H.code,round:H.round,phase:H.phase,left:Math.max(0,H.endsAt-now),dur:H.phase==='bet'?R_BET:H.phase==='spin'?R_SPIN:R_RES,
-    result:H.phase==='bet'?null:H.result,history:H.history.slice(0,12),host:pid,
-    players:Object.entries(H.players).map(([id,p])=>({id,name:p.name,balance:p.balance,rebuys:p.rebuys,bets:p.bets,ack:p.ack,last:p.last,online:id===pid?true:p.online}))}}
-function broadcast(){const s=hostState();for(const c of H.conns.values()){if(c.open)try{c.send(s)}catch{}}onState(s)}
-function hostAction(id,m){const p=H.players[id];if(!p||!m||typeof m!=='object')return;
+  return{t:'state',v:2,at:now,code:N.code,host:pid,round:H.round,phase:H.phase,left:Math.max(0,H.endsAt-now),dur:H.phase==='bet'?R_BET:H.phase==='spin'?R_SPIN:R_RES,
+    result:H.phase==='bet'?null:H.result,history:H.history.slice(0,12),
+    players:Object.entries(H.players).map(([id,p])=>({id,name:p.name,balance:p.balance,rebuys:p.rebuys,bets:p.bets,ack:p.ack,last:p.last,online:isOn(id,p,now)}))}}
+function broadcast(){if(!H.on)return;const s=hostState();H.lastBc=Date.now();pub('s',s,true);onState(s)}
+function hostAction(m){if(!m||typeof m!=='object'||typeof m.id!=='string'||m.id.length>40)return;const now=Date.now();
+  const known=!!H.players[m.id],p=hostPlayer(m.id,m.name),was=isOn(m.id,p,now);p.seen=now;
+  if(!known||!was){if(m.id!==pid)toast(p.name+' ist da');broadcast()}
   if(m.t==='bets'){
-    if(H.phase!=='bet'||typeof m.bets!=='object'||!m.bets)return broadcast();
-    const clean={};for(const k in m.bets){const v=Math.floor(+m.bets[k]);if(KEYS.has(k)&&v>0&&v<1e8)clean[k]=v}
-    const avail=p.balance+sum(p.bets),tot=sum(clean);
-    if(tot<=avail){p.bets=clean;p.balance=avail-tot}
+    if(H.phase==='bet'&&m.bets&&typeof m.bets==='object'){const clean={};for(const k in m.bets){const v=Math.floor(+m.bets[k]);if(KEYS.has(k)&&v>0&&v<1e8)clean[k]=v}
+      const avail=p.balance+sum(p.bets),tot=sum(clean);if(tot<=avail){p.bets=clean;p.balance=avail-tot}}
     p.ack=Math.max(p.ack,+m.seq||0);broadcast()}
-  else if(m.t==='rebuy'){if(p.balance<10&&!sum(p.bets)){p.balance+=START;p.rebuys++;hostSave()}broadcast()}}
-function hostTick(){const now=Date.now();let gone=false;
-  for(const[id,c]of H.conns){const p=H.players[id];if(p&&now-(p.seen||0)>15000){H.conns.delete(id);p.online=false;gone=true;try{c.close()}catch{}}}
-  if(now<H.endsAt){if(gone)broadcast();return}
-  if(H.phase==='bet'){H.phase='spin';H.result=rnd37();H.endsAt=now+R_SPIN}
-  else if(H.phase==='spin'){H.phase='res';H.endsAt=now+R_RES;const n=H.result;
-    for(const p of Object.values(H.players)){const st=sum(p.bets);if(st){const w=payout(p.bets,n);p.balance+=w;p.last={round:H.round,stake:st,win:w,bets:p.bets}}p.bets={}}
-    H.history.unshift(n);H.history.length=Math.min(H.history.length,30);hostSave()}
-  else{H.phase='bet';H.round++;H.result=null;H.endsAt=now+R_BET}
-  broadcast()}
-function startHost(code,saved){
-  if(typeof Peer==='undefined')return lobbyErr('Online-Funktion konnte nicht laden. Prüfe dein Internet und lade neu.');
-  lobbyErr('Erstelle Tisch…');
-  const peer=new Peer(PREFIX+code);H.peer=peer;
-  peer.on('open',()=>{H.on=true;H.code=code;
-    if(saved&&saved.players){for(const[k,v]of Object.entries(saved.players)){const p=hostPlayer(k,v.name);p.balance=+v.balance||0;p.rebuys=+v.rebuys||0}H.history=Array.isArray(saved.history)?saved.history.filter(n=>n>=0&&n<=36):[];H.round=+saved.round||1}
-    hostPlayer(pid,myName).online=true;H.phase='bet';H.endsAt=Date.now()+R_BET;
-    enterTable(code,true);hostSave();broadcast();setInterval(hostTick,200)});
-  peer.on('connection',c=>{let id=null;
-    c.on('data',m=>{if(!m||typeof m!=='object')return;if(id&&H.players[id])H.players[id].seen=Date.now();if(m.t==='ping')return;
-      if(m.t==='hello'&&typeof m.id==='string'&&m.id.length<40&&!id){id=m.id;
-        const old=H.conns.get(id);if(old&&old!==c)try{old.close()}catch{}
-        H.conns.set(id,c);const p=hostPlayer(id,String(m.name||'Gast').slice(0,16)||'Gast');p.online=true;p.seen=Date.now();hostSave();broadcast();toast(p.name+' ist da');return}
-      if(id)hostAction(id,m)});
-    const bye=()=>{if(id&&H.conns.get(id)===c){H.conns.delete(id);if(H.players[id])H.players[id].online=false;broadcast()}};
-    c.on('close',bye);c.on('error',bye)});
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch{}});
-  peer.on('error',e=>{const t=e&&e.type;
-    if(t==='unavailable-id'&&!H.on){try{peer.destroy()}catch{};if(saved)return lobbyErr('Dieser Tisch ist schon offen (vielleicht in einem anderen Tab).');return startHost(newCode())}
-    if(!H.on)lobbyErr('Der Online-Server ist gerade nicht erreichbar. Versuch es gleich nochmal.');
-    else if(t==='network'||t==='server-error')toast('Server-Verbindung wackelt…')})}
+  else if(m.t==='rebuy'){if(p.balance<10&&!sum(p.bets)){p.balance+=START;p.rebuys++}broadcast()}}
+function hostTick(){const now=Date.now();
+  const onl=Object.entries(H.players).filter(([id,p])=>isOn(id,p,now)).map(([id])=>id).join();
+  if(now>=H.endsAt){
+    if(H.phase==='bet'){H.phase='spin';H.result=rnd37();H.endsAt=now+R_SPIN}
+    else if(H.phase==='spin'){H.phase='res';H.endsAt=now+R_RES;const n=H.result;
+      for(const p of Object.values(H.players)){const st=sum(p.bets);if(st){const w=payout(p.bets,n);p.balance+=w;p.last={round:H.round,stake:st,win:w,bets:p.bets}}p.bets={}}
+      H.history.unshift(n);H.history.length=Math.min(H.history.length,30)}
+    else{H.phase='bet';H.round++;H.result=null;H.endsAt=now+R_BET}
+    H.onl=onl;return broadcast()}
+  if(onl!==H.onl||now-H.lastBc>2500){H.onl=onl;broadcast()}}
+function becomeHost(from){
+  H.players={};H.history=[];H.round=1;
+  if(from&&Array.isArray(from.players)){
+    for(const p of from.players){if(!p||typeof p.id!=='string')continue;const q=hostPlayer(p.id,p.name);
+      q.balance=Math.max(0,Math.floor(+p.balance||0)+sum(p.bets));q.rebuys=+p.rebuys||0;q.last=p.last&&typeof p.last==='object'?p.last:null;q.ack=+p.ack||0}
+    H.history=Array.isArray(from.history)?from.history.filter(n=>Number.isInteger(n)&&n>=0&&n<=36):[];H.round=(+from.round||0)+1}
+  hostPlayer(pid,myName).seen=Date.now();
+  H.on=true;H.phase='bet';H.result=null;H.endsAt=Date.now()+R_BET;
+  N.cli.subscribe(N.base+'/a');clearInterval(H.timer);H.timer=setInterval(hostTick,200);
+  enterTable(N.code,true);broadcast();if(from)toast('Du leitest jetzt den Tisch.')}
+function stepDown(){H.on=false;clearInterval(H.timer);try{N.cli.unsubscribe(N.base+'/a')}catch{};C.isHost=false;setHostNote()}
+function handleState(s,retain){if(!s||!Array.isArray(s.players)||s.host===pid)return;
+  if(H.on){if(!retain&&String(s.host)<pid){stepDown();C.lastLive=Date.now();onState(s)}return}
+  if(!retain)C.lastLive=Date.now();onState(s)}
 
-/* ================= CLIENT ================= */
-const C={peer:null,conn:null,code:'',isHost:false,s:null,seq:0,local:null,lastPhase:null,lastRound:-1,endAt:0,dur:1,undo:[],chip:10,retries:0};
+/* ================= SPIELER ================= */
+const C={code:'',isHost:false,s:null,seq:0,local:null,lastPhase:null,lastRound:-1,endAt:0,dur:1,undo:[],chip:10,lastLive:0,inTable:false};
 let myName='';
-setInterval(()=>{if(!C.isHost&&C.conn&&C.conn.open)try{C.conn.send({t:'ping'})}catch{}},5000);
-function send(m){if(C.isHost)return hostAction(pid,m);if(C.conn&&C.conn.open)try{C.conn.send(m)}catch{}else toast('Nicht verbunden.')}
-function joinTable(code){
-  if(typeof Peer==='undefined')return lobbyErr('Online-Funktion konnte nicht laden. Prüfe dein Internet und lade neu.');
-  lobbyErr('Verbinde mit Tisch '+code+'…');
-  if(C.peer)try{C.peer.destroy()}catch{}
-  const peer=new Peer();C.peer=peer;C.code=code;
-  peer.on('open',()=>{const c=peer.connect(PREFIX+code,{reliable:true});C.conn=c;
-    const to=setTimeout(()=>{if(!c.open){lobbyErr('Tisch '+code+' antwortet nicht. Ist der Ersteller noch online?');showLost('Tisch antwortet nicht.')}},12000);
-    c.on('open',()=>{clearTimeout(to);C.retries=0;c.send({t:'hello',id:pid,name:myName});enterTable(code,false);$('lost').hidden=true});
-    c.on('data',m=>{if(m&&m.t==='state')onState(m)});
-    c.on('close',()=>{if(C.conn===c)showLost('Verbindung zum Tisch verloren.')});
-    c.on('error',()=>{if(C.conn===c)showLost('Verbindung zum Tisch verloren.')})});
-  peer.on('error',e=>{const t=e&&e.type;
-    if(t==='peer-unavailable'){lobbyErr('Tisch '+code+' gibt es nicht oder der Ersteller ist offline.');if(C.s)showLost('Der Tisch ist gerade offline.')}
-    else{lobbyErr('Der Online-Server ist gerade nicht erreichbar.');if(C.s)showLost('Keine Verbindung.')}})}
-function showLost(t){if(C.isHost)return;$('lostTxt').textContent=t;$('lost').hidden=false;
-  if(C.s&&C.retries<5){C.retries++;clearTimeout(showLost.t);showLost.t=setTimeout(()=>joinTable(C.code),3000)}}
-$('bReconnect').onclick=()=>{C.retries=0;joinTable(C.code)};
+function send(m){m={...m,id:pid,name:myName};if(H.on)return hostAction(m);if(N.cli&&N.cli.connected)pub('a',m);else toast('Nicht verbunden – warte kurz.')}
+setInterval(()=>{if(C.inTable&&!H.on)pub('a',{t:'ping',id:pid,name:myName})},4000);
+setInterval(()=>{if(!C.inTable||H.on){$('lost').hidden=true;return}
+  const stale=Date.now()-C.lastLive;$('lost').hidden=stale<7000;
+  if(stale<7000||!C.s)return;
+  const cands=C.s.players.filter(p=>p.id!==C.s.host&&(p.online||p.id===pid)).map(p=>p.id).sort();let rank=cands.indexOf(pid);if(rank<0)rank=cands.length;
+  $('lostTxt').textContent='Der Tisch-Leiter ist weg – ein anderer Spieler übernimmt gleich automatisch…';
+  if(stale>9000+rank*5000)becomeHost(C.s)},1000);
+$('bReconnect').onclick=()=>{if(C.s&&!H.on)becomeHost(C.s)};
 
-function enterTable(code,isHost){C.code=code;C.isHost=isHost;$('lobby').hidden=true;$('tCode').textContent=code;
-  store.set('roulette-name',myName);
+async function connectAny(code,findTable){
+  if(typeof mqtt==='undefined')return lobbyErr('Online-Funktion konnte nicht laden. Prüfe dein Internet und lade neu.');
+  for(let i=0;i<BROKERS.length;i++){
+    lobbyErr((findTable?'Suche Tisch '+code:'Erstelle Tisch')+'… ('+(i+1)+'/'+BROKERS.length+')');
+    const cli=await brokerConnect(BROKERS[i]);if(!cli)continue;
+    if(!findTable){attach(cli,code);lobbyErr('');return becomeHost(null)}
+    const r=await probe(cli,TOPIC+code,4500);
+    if(r.got){attach(cli,code);lobbyErr('');
+      if(r.live){C.lastLive=Date.now();enterTable(code,false);onState(r.got);send({t:'ping'})}
+      else becomeHost(r.got);
+      return}
+    try{cli.end(true)}catch{}}
+  lobbyErr(findTable?'Tisch '+code+' nicht gefunden. Stimmt der Code?':'Keine Verbindung zum Internet-Server. Versuch es gleich nochmal.')}
+
+function setHostNote(){$('hostNote').textContent=C.isHost?'Dein Gerät leitet gerade den Tisch. Wenn du gehst, übernimmt automatisch ein anderer Spieler – niemand verliert sein Geld.':'Wenn der Tisch-Leiter geht, übernimmt automatisch ein anderer Spieler.'}
+function enterTable(code,isHost){C.code=code;C.isHost=isHost;C.inTable=true;$('lobby').hidden=true;$('tCode').textContent=code;
+  store.set('roulette-name',myName);store.set('roulette-last',code);
   try{const u=new URL(location.href);u.searchParams.set('tisch',code);history.replaceState(null,'',u)}catch{}
-  $('hostNote').textContent=isHost?'Du bist der Host: Lass diese Seite offen und im Vordergrund, sonst bleibt der Tisch für alle stehen.':'';
-  buildBoard()}
+  setHostNote();buildBoard()}
 const shareUrl=()=>{try{const u=new URL(location.href);u.search='';u.hash='';u.searchParams.set('tisch',C.code);return u.href}catch{return location.href}};
 $('bShare').onclick=async()=>{const url=shareUrl(),text='Komm an meinen Roulette-Tisch! Code: '+C.code;
   if(navigator.share){try{await navigator.share({title:'Roulette',text,url});return}catch(e){if(e&&e.name==='AbortError')return}}
@@ -375,16 +395,19 @@ setInterval(()=>{if(!C.s)return;const left=Math.max(0,C.endAt-Date.now()),ph=C.s
 
 /* ================= LOBBY ================= */
 function lobbyErr(t){$('lobbyErr').textContent=t}
+let busy=false;
 function readName(){const n=$('nameIn').value.trim().slice(0,16);if(!n){lobbyErr('Gib zuerst deinen Spielernamen ein.');$('nameIn').focus();return false}myName=n;pickId(n);return true}
 $('nameIn').value=store.get('roulette-name')||'';
 const urlCode=(new URLSearchParams(location.search).get('tisch')||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5);
 if(urlCode){$('codeIn').value=urlCode;$('bCreate').classList.remove('gold')}
-const saved=store.get('roulette-host');
-if(saved&&typeof saved.code==='string'&&/^[A-Z0-9]{5}$/.test(saved.code)){$('bResume').hidden=false;$('bResume').textContent='Meinen Tisch '+saved.code+' wieder öffnen'}
-$('bCreate').onclick=()=>{if(readName()){store.set('roulette-host',null);startHost(newCode())}};
-$('bResume').onclick=()=>{if(readName())startHost(saved.code,saved)};
+const last=store.get('roulette-last');
+if(typeof last==='string'&&/^[A-Z0-9]{5}$/.test(last)&&last!==urlCode){$('bResume').hidden=false;$('bResume').textContent='Zurück an Tisch '+last}
+async function go(fn){if(busy)return;busy=true;for(const b of document.querySelectorAll('#lobby button'))b.disabled=true;
+  try{await fn()}finally{busy=false;for(const b of document.querySelectorAll('#lobby button'))b.disabled=false}}
+$('bCreate').onclick=()=>{if(readName())go(()=>connectAny(newCode(),false))};
+$('bResume').onclick=()=>{if(readName())go(()=>connectAny(last,true))};
 $('lobbyForm').addEventListener('submit',e=>{e.preventDefault();if(!readName())return;const c=$('codeIn').value.toUpperCase().replace(/[^A-Z0-9]/g,'');
-  if(c.length!==5)return lobbyErr('Der Code hat 5 Zeichen.');joinTable(c)});
+  if(c.length!==5)return lobbyErr('Der Code hat 5 Zeichen.');go(()=>connectAny(c,true))});
 }
 </script>
 </body>
